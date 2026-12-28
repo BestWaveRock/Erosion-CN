@@ -61,6 +61,19 @@ struct BetaNoticeDiagnosticView: View {
             }
 
             Section {
+                Text("唯讀 dump：MobileGestalt 緩存全部鍵值 + SystemVersion.plist，找 build/開發者標誌線索。報告可能含裝置標識，只發給可信的人。")
+                    .font(.subheadline)
+                Button {
+                    Task { await dumpGestalt() }
+                } label: {
+                    Label("Dump Gestalt + SystemVersion", systemImage: "list.bullet.rectangle")
+                }
+                .disabled(isScanning)
+            } header: {
+                Text("Gestalt / SystemVersion Dump")
+            }
+
+            Section {
                 Text("實驗：把 SBDeveloperBrickAlert1/2/3 = true 寫入 .GlobalPreferences.plist 全域域，respring 後測試解鎖是否還彈 Beta 提醒。可隨時移除還原。")
                     .font(.subheadline)
                 Button {
@@ -333,6 +346,60 @@ struct BetaNoticeDiagnosticView: View {
         guard readback == outData else { experimentNote += "；讀回不一致（cfprefsd 可能改寫）"; return }
         experimentNote += "；寫入成功，正在 Respring…"
         mgr.shouldRespring = true
+    }
+
+    // MARK: - Gestalt / SystemVersion dump (read-only)
+
+    private func dumpGestalt() async {
+        isScanning = true
+        copied = false
+        defer { isScanning = false }
+        var lines: [String] = ["=== Gestalt + SystemVersion dump (read-only) ===",
+                               "Date: \(ISO8601DateFormatter().string(from: Date()))", ""]
+        let paths = [
+            "/private/var/containers/Shared/SystemGroup/systemgroup.com.apple.mobilegestaltcache/Library/Caches/com.apple.MobileGestalt.plist",
+            "/System/Library/CoreServices/SystemVersion.plist",
+            "/System/Library/CoreServices/SoftwareVersion.plist"
+        ]
+        for path in paths {
+            lines.append("--- \(path)")
+            lines.append("exists=\(fm.fileExists(atPath: path)) readable=\(fm.isReadableFile(atPath: path)) writable=\(fm.isWritableFile(atPath: path))")
+            if !fm.isReadableFile(atPath: path) {
+                let grant = await wq.grantAccessAsync(path: path, requireWrite: false)
+                lines.append("file grant: ok=\(grant.0) code=\(grant.1) \(grant.2)")
+            }
+            guard let data = try? Data(contentsOf: URL(fileURLWithPath: path)),
+                  let obj = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil) else {
+                lines.append("read/parse: FAILED"); lines.append(""); continue
+            }
+            lines.append("size=\(data.count) bytes")
+            dumpAll(obj, keyPath: "", into: &lines)
+            lines.append("")
+        }
+        lines.append("=== End of dump (no files were written) ===")
+        report = lines.joined(separator: "\n")
+    }
+
+    private func dumpAll(_ value: Any, keyPath: String, into out: inout [String]) {
+        if let dict = value as? [String: Any] {
+            for key in dict.keys.sorted() {
+                let child = dict[key]!
+                let path = keyPath.isEmpty ? key : keyPath + "." + key
+                let lower = key.lowercased()
+                if ["serial", "imei", "udid", "ecid", "macaddress", "bluetoothaddress", "wifiaddress"].contains(where: { lower.contains($0) }) {
+                    out.append("  \(path) = <redacted>")
+                } else if child is [String: Any] || child is [Any] {
+                    out.append("  \(path) = \(describe(child))")
+                    dumpAll(child, keyPath: path, into: &out)
+                } else {
+                    out.append("  \(path) = \(describe(child))")
+                }
+            }
+        } else if let array = value as? [Any] {
+            for (index, element) in array.enumerated() {
+                dumpAll(element, keyPath: "\(keyPath)[\(index)]", into: &out)
+            }
+        }
     }
 
     private func describe(_ value: Any) -> String {
