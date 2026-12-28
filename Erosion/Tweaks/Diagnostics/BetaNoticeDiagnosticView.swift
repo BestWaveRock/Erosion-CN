@@ -80,6 +80,28 @@ struct BetaNoticeDiagnosticView: View {
                 Text("BrickAlert 全域域實驗")
             }
 
+            Section {
+                Text("實驗 2：直接改 com.apple.springboard.plist 本體。首次操作自動備份原檔到 App 文檔目錄，寫入帶讀回校驗，可一鍵還原備份。")
+                    .font(.subheadline)
+                Button {
+                    Task { await springboardExperiment(.addStage4) }
+                } label: {
+                    Label("A：新增 SBDeveloperBrickAlert4=true 並 Respring", systemImage: "plus.circle")
+                }
+                Button {
+                    Task { await springboardExperiment(.removeStages) }
+                } label: {
+                    Label("B：刪除 BrickAlert1-3 並 Respring", systemImage: "minus.circle")
+                }
+                Button(role: .destructive) {
+                    Task { await springboardExperiment(.restore) }
+                } label: {
+                    Label("還原 springboard.plist 備份並 Respring", systemImage: "arrow.uturn.backward")
+                }
+            } header: {
+                Text("springboard.plist 本體實驗")
+            }
+
             if !report.isEmpty {
                 Section {
                     HStack {
@@ -261,6 +283,50 @@ struct BetaNoticeDiagnosticView: View {
         } catch {
             experimentNote = "錯誤：\(error.localizedDescription)"
         }
+    }
+
+    private enum SBExperiment { case addStage4, removeStages, restore }
+
+    private func springboardExperiment(_ mode: SBExperiment) async {
+        let path = "/private/var/mobile/Library/Preferences/com.apple.springboard.plist"
+        let backupURL = URL.documentsDirectory.appendingPathComponent("OriginalSpringboard.plist")
+        let dirGrant = await wq.grantAccessAsync(path: Self.prefsDir, requireWrite: true)
+        let fileGrant = await wq.grantAccessAsync(path: path, requireWrite: true)
+        experimentNote = "授權 dir=\(dirGrant.0)/\(dirGrant.1) file=\(fileGrant.0)/\(fileGrant.1) writable=\(fm.isWritableFile(atPath: path))"
+        guard let data = try? Data(contentsOf: URL(fileURLWithPath: path)) else {
+            experimentNote += "；讀取失敗，未寫入"; return
+        }
+        if !fm.fileExists(atPath: backupURL.path) {
+            try? data.write(to: backupURL, options: .atomic)
+        }
+        let outData: Data
+        switch mode {
+        case .restore:
+            guard let bak = try? Data(contentsOf: backupURL) else {
+                experimentNote += "；無備份可還原"; return
+            }
+            outData = bak
+        case .addStage4, .removeStages:
+            guard let dict = (try? PropertyListSerialization.propertyList(from: data, options: [.mutableContainersAndLeaves], format: nil)) as? NSMutableDictionary else {
+                experimentNote += "；解析失敗，未寫入"; return
+            }
+            if mode == .addStage4 {
+                dict["SBDeveloperBrickAlert4"] = kCFBooleanTrue
+                dict["SBDeveloperBrickAlert5"] = kCFBooleanTrue
+            } else {
+                for i in 1...5 { dict.removeObject(forKey: "SBDeveloperBrickAlert\(i)") }
+            }
+            guard let out = try? PropertyListSerialization.data(fromPropertyList: dict, format: .binary, options: 0) else {
+                experimentNote += "；序列化失敗，未寫入"; return
+            }
+            outData = out
+        }
+        let res = writeFileAtomically(outData, to: URL(fileURLWithPath: path))
+        guard res.0 else { experimentNote += "；寫入失敗：\(res.1)"; return }
+        let readback = try? Data(contentsOf: URL(fileURLWithPath: path))
+        guard readback == outData else { experimentNote += "；讀回不一致（cfprefsd 可能改寫）"; return }
+        experimentNote += "；寫入成功，正在 Respring…"
+        mgr.shouldRespring = true
     }
 
     private func describe(_ value: Any) -> String {
