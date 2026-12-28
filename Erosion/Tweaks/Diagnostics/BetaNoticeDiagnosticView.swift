@@ -17,6 +17,8 @@ import SwiftUI
 import UIKit
 
 struct BetaNoticeDiagnosticView: View {
+    @EnvironmentObject private var mgr: ErosionManager
+    @State private var experimentNote = ""
     @State private var isScanning = false
     @State private var report: String = ""
     @State private var copied = false
@@ -56,6 +58,26 @@ struct BetaNoticeDiagnosticView: View {
                 .disabled(isScanning)
             } header: {
                 Text("Beta 提醒診斷")
+            }
+
+            Section {
+                Text("實驗：把 SBDeveloperBrickAlert1/2/3 = true 寫入 .GlobalPreferences.plist 全域域，respring 後測試解鎖是否還彈 Beta 提醒。可隨時移除還原。")
+                    .font(.subheadline)
+                Button {
+                    Task { await setBrickAlertKeys(true) }
+                } label: {
+                    Label("寫入三鍵並 Respring", systemImage: "flask")
+                }
+                Button(role: .destructive) {
+                    Task { await setBrickAlertKeys(false) }
+                } label: {
+                    Label("移除三鍵並 Respring（還原）", systemImage: "arrow.uturn.backward")
+                }
+                if !experimentNote.isEmpty {
+                    Text(experimentNote).font(.caption.monospaced())
+                }
+            } header: {
+                Text("BrickAlert 全域域實驗")
             }
 
             if !report.isEmpty {
@@ -213,6 +235,31 @@ struct BetaNoticeDiagnosticView: View {
             for (index, element) in array.enumerated() {
                 collectMatches(element, keyPath: "\(keyPath)[\(index)]", into: &out)
             }
+        }
+    }
+
+    private func setBrickAlertKeys(_ enabled: Bool) async {
+        let path = "/private/var/mobile/Library/Preferences/.GlobalPreferences.plist"
+        let keys = ["SBDeveloperBrickAlert1", "SBDeveloperBrickAlert2", "SBDeveloperBrickAlert3"]
+        _ = await wq.grantAccessAsync(path: Self.prefsDir, requireWrite: true)
+        guard let data = try? Data(contentsOf: URL(fileURLWithPath: path)),
+              let dict = (try? PropertyListSerialization.propertyList(from: data, options: [.mutableContainersAndLeaves], format: nil)) as? NSMutableDictionary else {
+            experimentNote = "讀取 .GlobalPreferences.plist 失敗，未寫入"
+            return
+        }
+        for key in keys {
+            if enabled { dict[key] = kCFBooleanTrue } else { dict.removeObject(forKey: key) }
+        }
+        do {
+            let out = try PropertyListSerialization.data(fromPropertyList: dict, format: .binary, options: 0)
+            let res = writeFileAtomically(out, to: URL(fileURLWithPath: path))
+            guard res.0 else { experimentNote = "寫入失敗：\(res.1)"; return }
+            let readback = try Data(contentsOf: URL(fileURLWithPath: path))
+            guard readback == out else { experimentNote = "讀回不一致，未確認寫入"; return }
+            experimentNote = enabled ? "三鍵已寫入全域域，正在 Respring…" : "三鍵已移除，正在 Respring…"
+            mgr.shouldRespring = true
+        } catch {
+            experimentNote = "錯誤：\(error.localizedDescription)"
         }
     }
 
