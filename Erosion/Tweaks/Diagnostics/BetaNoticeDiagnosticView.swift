@@ -321,7 +321,13 @@ struct BetaNoticeDiagnosticView: View {
             }
             outData = out
         }
-        let res = writeFileAtomically(outData, to: URL(fileURLWithPath: path))
+        var res = writeFileAtomically(outData, to: URL(fileURLWithPath: path))
+        if !res.0 {
+            // Fallback: replace via directory (temp file + rename), for files
+            // whose inode is not directly writable but whose dir grant passed.
+            experimentNote += "；原位寫入失敗（\(res.1)），改用目錄替換"
+            res = writeFileTemp(outData, to: URL(fileURLWithPath: path))
+        }
         guard res.0 else { experimentNote += "；寫入失敗：\(res.1)"; return }
         let readback = try? Data(contentsOf: URL(fileURLWithPath: path))
         guard readback == outData else { experimentNote += "；讀回不一致（cfprefsd 可能改寫）"; return }
