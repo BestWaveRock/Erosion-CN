@@ -34,12 +34,12 @@ struct BetaNoticeDiagnosticView: View {
     ]
 
     private static let prefsDir = "/private/var/mobile/Library/Preferences"
-    private static let keywords = ["beta", "expir", "update", "seed", "developer"]
+    private static let keywords = ["beta", "expir", "update", "seed", "developer", "brick", "alert", "internalbuild", "developerbuild"]
 
     var body: some View {
         List {
             Section {
-                Text("唯讀診斷：掃描候選偏好 plist 中含 beta / expir / update / seed / developer 的鍵。")
+                Text("唯讀診斷 v2：全量掃描 Preferences 全部 plist 中含 beta / expir / update / seed / developer / brick / alert 的鍵，並列出 springboard 與 GlobalPreferences 的全部鍵名。")
                     .font(.subheadline)
                 Text("本頁不會寫入任何系統檔案。報告可能包含裝置設定值，分享前請自行檢查。")
                     .font(.caption)
@@ -94,7 +94,7 @@ struct BetaNoticeDiagnosticView: View {
 
         var lines: [String] = []
         let os = ProcessInfo.processInfo.operatingSystemVersion
-        lines.append("=== Beta Notice Diagnostic (read-only) ===")
+        lines.append("=== Beta Notice Diagnostic v2 full scan (read-only) ===")
         lines.append("Date: \(ISO8601DateFormatter().string(from: Date()))")
         lines.append("iOS: \(os.majorVersion).\(os.minorVersion).\(os.patchVersion)")
         lines.append("Bundle ID: \(Bundle.main.bundleIdentifier ?? "?")")
@@ -125,7 +125,32 @@ struct BetaNoticeDiagnosticView: View {
         }
 
         for path in files {
-            lines.append(contentsOf: await inspect(path: path))
+            lines.append(contentsOf: await inspect(path: path, dumpAllKeys: true))
+            lines.append("")
+        }
+
+        // v2: full scan of every plist in Preferences; only files with
+        // keyword matches are reported, to keep the report readable.
+        if let names = try? fm.contentsOfDirectory(atPath: Self.prefsDir) {
+            let plists = names.filter { $0.hasSuffix(".plist") }.sorted()
+            lines.append("=== Full scan: \(plists.count) plists ===")
+            var scanned = 0, unreadable = 0, withMatches = 0
+            for name in plists {
+                let path = Self.prefsDir + "/" + name
+                if files.contains(path) { continue }
+                guard let data = try? Data(contentsOf: URL(fileURLWithPath: path)),
+                      let obj = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil)
+                else { unreadable += 1; continue }
+                scanned += 1
+                var matches: [String] = []
+                collectMatches(obj, keyPath: "", into: &matches)
+                if !matches.isEmpty {
+                    withMatches += 1
+                    lines.append("--- \(name) writable=\(fm.isWritableFile(atPath: path))")
+                    lines.append(contentsOf: matches)
+                }
+            }
+            lines.append("full scan done: scanned=\(scanned) unreadable=\(unreadable) filesWithMatches=\(withMatches)")
             lines.append("")
         }
 
@@ -133,7 +158,7 @@ struct BetaNoticeDiagnosticView: View {
         report = lines.joined(separator: "\n")
     }
 
-    private func inspect(path: String) async -> [String] {
+    private func inspect(path: String, dumpAllKeys: Bool = false) async -> [String] {
         var out: [String] = ["--- \(path)"]
         let exists = fm.fileExists(atPath: path)
         out.append("exists=\(exists)")
@@ -164,6 +189,13 @@ struct BetaNoticeDiagnosticView: View {
         }
         out.append("matching keys: \(matches.count)")
         out.append(contentsOf: matches.isEmpty ? ["  (none)"] : matches)
+        if dumpAllKeys, let dict = obj as? [String: Any],
+           path.hasSuffix("com.apple.springboard.plist") || path.hasSuffix(".GlobalPreferences.plist") {
+            out.append("all top-level keys:")
+            for key in dict.keys.sorted() {
+                out.append("  \(key) = \(describe(dict[key]!))")
+            }
+        }
         return out
     }
 
