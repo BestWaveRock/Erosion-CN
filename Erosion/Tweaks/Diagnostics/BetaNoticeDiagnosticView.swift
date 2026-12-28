@@ -1,0 +1,209 @@
+//
+//  BetaNoticeDiagnosticView.swift
+//  Erosion — Notice Disable 診斷版 (diagnostic addition, 2026-12-28)
+//
+//  READ-ONLY diagnostic for the iOS 27 Beta developer-build expiration
+//  alert shown after unlock. It reuses Erosion's existing sandbox-escape
+//  grant (wq.grantAccessAsync, requireWrite: false) to inspect candidate
+//  preference plists and report keys matching beta/expir/update/seed/
+//  developer. It NEVER writes to any system file.
+//
+//  This file is part of a derivative of Erosion-CN
+//  (https://github.com/Kianuni/Erosion-CN), licensed under GPL-3.0.
+//  See LICENSE in the repository root.
+//
+
+import SwiftUI
+import UIKit
+
+struct BetaNoticeDiagnosticView: View {
+    @State private var isScanning = false
+    @State private var report: String = ""
+    @State private var copied = false
+
+    /// Preference domains plausibly related to SpringBoard / software update.
+    private static let candidateFiles: [String] = [
+        "/private/var/mobile/Library/Preferences/.GlobalPreferences.plist",
+        "/private/var/mobile/Library/Preferences/com.apple.springboard.plist",
+        "/private/var/mobile/Library/Preferences/com.apple.SoftwareUpdate.plist",
+        "/private/var/mobile/Library/Preferences/com.apple.softwareupdate.plist",
+        "/private/var/mobile/Library/Preferences/com.apple.OTASoftwareUpdate.plist",
+        "/private/var/mobile/Library/Preferences/com.apple.MobileSoftwareUpdate.plist",
+        "/private/var/mobile/Library/Preferences/com.apple.preferences.softwareupdate.plist",
+        "/private/var/containers/Shared/SystemGroup/systemgroup.com.apple.mobilegestaltcache/Library/Caches/com.apple.MobileGestalt.plist"
+    ]
+
+    private static let prefsDir = "/private/var/mobile/Library/Preferences"
+    private static let keywords = ["beta", "expir", "update", "seed", "developer"]
+
+    var body: some View {
+        List {
+            Section {
+                Text("唯讀診斷：掃描候選偏好 plist 中含 beta / expir / update / seed / developer 的鍵。")
+                    .font(.subheadline)
+                Text("本頁不會寫入任何系統檔案。報告可能包含裝置設定值，分享前請自行檢查。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Button {
+                    Task { await scan() }
+                } label: {
+                    if isScanning {
+                        HStack { ProgressView(); Text("掃描中…") }
+                    } else {
+                        Label("開始唯讀掃描", systemImage: "magnifyingglass")
+                    }
+                }
+                .disabled(isScanning)
+            } header: {
+                Text("Beta 提醒診斷")
+            }
+
+            if !report.isEmpty {
+                Section {
+                    HStack {
+                        ShareLink(item: report) {
+                            Label("分享報告", systemImage: "square.and.arrow.up")
+                        }
+                        Spacer()
+                        Button {
+                            UIPasteboard.general.string = report
+                            copied = true
+                        } label: {
+                            Label(copied ? "已複製" : "複製報告",
+                                  systemImage: copied ? "checkmark" : "doc.on.doc")
+                        }
+                    }
+                    Text(report)
+                        .font(.caption.monospaced())
+                        .textSelection(.enabled)
+                } header: {
+                    Text("診斷報告")
+                }
+            }
+        }
+        .navigationTitle("Beta 提醒診斷")
+        .navigationBarTitleDisplayMode(.inline)
+    }
+
+    // MARK: - Scan (read-only)
+
+    private func scan() async {
+        isScanning = true
+        copied = false
+        defer { isScanning = false }
+
+        var lines: [String] = []
+        let os = ProcessInfo.processInfo.operatingSystemVersion
+        lines.append("=== Beta Notice Diagnostic (read-only) ===")
+        lines.append("Date: \(ISO8601DateFormatter().string(from: Date()))")
+        lines.append("iOS: \(os.majorVersion).\(os.minorVersion).\(os.patchVersion)")
+        lines.append("Bundle ID: \(Bundle.main.bundleIdentifier ?? "?")")
+        lines.append("App Group (wq): \(wq.getAppGroup())")
+        lines.append("Openable App Group: \(wq.hasOpenableAppGroup())")
+        lines.append("")
+
+        // One grant for the Preferences directory, read-only.
+        let dirGrant = await wq.grantAccessAsync(path: Self.prefsDir, requireWrite: false)
+        lines.append("Preferences dir grant: ok=\(dirGrant.0) code=\(dirGrant.1) \(dirGrant.2)")
+        lines.append("")
+
+        // Also list any other plist in Preferences whose filename matches,
+        // so unknown domains are not missed.
+        var files = Self.candidateFiles
+        if let names = try? fm.contentsOfDirectory(atPath: Self.prefsDir) {
+            lines.append("Preferences dir listing: \(names.count) entries")
+            for name in names.sorted()
+            where name.hasSuffix(".plist")
+                && Self.keywords.contains(where: { name.lowercased().contains($0) }) {
+                let path = Self.prefsDir + "/" + name
+                if !files.contains(path) { files.append(path) }
+            }
+            lines.append("")
+        } else {
+            lines.append("Preferences dir listing: FAILED (not readable)")
+            lines.append("")
+        }
+
+        for path in files {
+            lines.append(contentsOf: await inspect(path: path))
+            lines.append("")
+        }
+
+        lines.append("=== End of report (no files were written) ===")
+        report = lines.joined(separator: "\n")
+    }
+
+    private func inspect(path: String) async -> [String] {
+        var out: [String] = ["--- \(path)"]
+        let exists = fm.fileExists(atPath: path)
+        out.append("exists=\(exists)")
+        guard exists else { return out }
+
+        if !fm.isReadableFile(atPath: path) {
+            let grant = await wq.grantAccessAsync(path: path, requireWrite: false)
+            out.append("file grant: ok=\(grant.0) code=\(grant.1) \(grant.2)")
+        }
+        // Writability is only *reported* (access(2) check via FileManager);
+        // this diagnostic never attempts a write.
+        out.append("readable=\(fm.isReadableFile(atPath: path)) writable=\(fm.isWritableFile(atPath: path))")
+
+        guard let data = try? Data(contentsOf: URL(fileURLWithPath: path)) else {
+            out.append("read: FAILED")
+            return out
+        }
+        out.append("size=\(data.count) bytes")
+        guard let obj = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil) else {
+            out.append("parse: FAILED (not a plist?)")
+            return out
+        }
+
+        var matches: [String] = []
+        collectMatches(obj, keyPath: "", into: &matches)
+        if let dict = obj as? [String: Any] {
+            out.append("top-level keys: \(dict.count)")
+        }
+        out.append("matching keys: \(matches.count)")
+        out.append(contentsOf: matches.isEmpty ? ["  (none)"] : matches)
+        return out
+    }
+
+    private func collectMatches(_ value: Any, keyPath: String, into out: inout [String]) {
+        if let dict = value as? [String: Any] {
+            for key in dict.keys.sorted() {
+                let child = dict[key]!
+                let path = keyPath.isEmpty ? key : keyPath + "." + key
+                if Self.keywords.contains(where: { key.lowercased().contains($0) }) {
+                    out.append("  \(path) = \(describe(child))")
+                }
+                collectMatches(child, keyPath: path, into: &out)
+            }
+        } else if let array = value as? [Any] {
+            for (index, element) in array.enumerated() {
+                collectMatches(element, keyPath: "\(keyPath)[\(index)]", into: &out)
+            }
+        }
+    }
+
+    private func describe(_ value: Any) -> String {
+        let text: String
+        switch value {
+        case let number as NSNumber:
+            text = CFGetTypeID(number) == CFBooleanGetTypeID()
+                ? (number.boolValue ? "true (Bool)" : "false (Bool)")
+                : "\(number) (Number)"
+        case let string as String:
+            text = "\"\(string)\" (String)"
+        case let date as Date:
+            text = "\(ISO8601DateFormatter().string(from: date)) (Date)"
+        case let data as Data:
+            text = "<\(data.count) bytes> (Data)"
+        case let array as [Any]:
+            text = "[\(array.count) items] (Array)"
+        case let dict as [String: Any]:
+            text = "{\(dict.count) keys} (Dictionary)"
+        default:
+            text = "\(value) (\(type(of: value)))"
+        }
+        return text.count > 300 ? String(text.prefix(300)) + "…" : text
+    }
+}
